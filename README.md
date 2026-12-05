@@ -2,7 +2,7 @@
 
 A lightweight, fullscreen, gamepad-controlled game launcher for Linux kiosks,
 written in Rust. It runs directly on a Linux virtual terminal through
-DRM/KMS, with no X11, Wayland or desktop environment, and hides RetroArch,
+fbdev or DRM/KMS without a display server. It hides RetroArch,
 MAME, DOSBox and other emulators behind a simple library of cover art.
 
 Players pick a game with a controller. The emulator starts directly, and when
@@ -75,11 +75,11 @@ the launcher in memory while the game runs, which suits small machines.
 
 ## Requirements
 
-- Linux with a DRM/KMS graphics driver, on a local virtual terminal
+- Linux with a framebuffer device or a DRM/KMS graphics driver, on a local virtual terminal
 - Rust stable, 1.85 or newer
-- SDL2 with `kmsdrm` support, plus SDL2_image, SDL2_ttf and SDL2_mixer
-- A working EGL/GBM stack (Mesa on most systems)
-- A C compiler, used once at build time to compile the bundled SQLite
+- SDL2, SDL2_image, SDL2_ttf and SDL2_mixer
+- For the `kmsdrm` backend, SDL with KMSDRM support and a working EGL/GBM stack
+- A C compiler and Linux userspace headers to compile bundled SQLite and the fbdev adapter
 
 SQLite is compiled into the binary, so no system SQLite library is needed.
 
@@ -185,8 +185,68 @@ This reports every game that cannot start, and launches nothing.
 Without `--config`, the launcher uses `./config.toml`, then `config.toml` beside
 the binary.
 
-Press `Ctrl+C` on the terminal to quit, or send `SIGTERM`. The menu deliberately
-has no quit button, because ordinary players should not reach a console.
+Send `SIGTERM` to quit, or press `Ctrl+C` on the terminal with an SDL display backend. The menu has no quit
+button on the gamepad, because ordinary players should not reach a console. A
+keyboard's `ESC` depends on `launcher.kioskMode`: with `false` it ends the menu, and
+with `true` it only restarts the menu.
+
+### Native framebuffer mode
+
+Set these keys in the existing `[display]` section.
+
+```toml
+[display]
+backend = "fbdev"
+overscan_percent = 6
+```
+
+Use an unset `SDL_VIDEODRIVER` and run the menu in the foreground on an active
+Linux VT. The kiosk user needs read/write access to `/dev/fb0`, typically
+through the `video` group. Set `KIOSK_FRAMEBUFFER` to use a different fbdev
+device. The menu reads the dimensions, pixel format, stride and visible offsets
+from the kernel and presents an SDL software surface through a shared
+framebuffer mapping. SDL still provides artwork, fonts, audio and controller
+events. The console supplies keyboard events, including arrows, Page Up, Page
+Down, Tab, Enter and Escape. For remote shutdown use `kiosk-loop.sh stop`
+or send SIGTERM when running the binary directly.
+
+Use the inset only where needed. The measured setting for the Toshiba CRT on
+the HP laptop was 6% per edge at 640×480. A display mode change requires a
+menu restart. The emulator selects its own display backend and geometry.
+The menu restores the VT before starting an emulator and acquires it again
+when the emulator exits. Use `backend = "kmsdrm"` if the target lacks a
+usable packed true-color framebuffer.
+
+#### Updating the HP kiosk deployment
+
+The Arch x86-64 target uses `/home/arcade/kioskgamemenu`. Its existing
+`getty@tty1` override logs in as `arcade`. The user's Bash login profile
+launches `scripts/kiosk-loop.sh` only on tty1. The existing
+`kiosk-display-select.service` selects the HDMI output and ALSA routing
+before the getty. The kernel command line already selects 640×480.
+The existing `video`, `input` and `audio` memberships provide device access.
+
+For an update, build `cargo build --locked --release` on the development
+machine and copy `target/release/kioskgamemenu` to a staging path on the
+kiosk. Check the staged binary with `ldd` and
+`kioskgamemenu --check --config /home/arcade/kioskgamemenu/config.toml`.
+Stop the running menu as `arcade` with `scripts/kiosk-loop.sh stop` and
+back up the installed binary and config. Install the binary with mode 0755
+and ownership `arcade:arcade`. Set the two display keys above in the deployed
+config and run `--check` again. Restart `getty@tty1.service` over SSH to
+exercise the existing boot path. Verify the process owner and VT with
+`ps -t tty1 -o user,pid,args` and check `data/kiosk.log` for
+`display ready: fbdev`. Keep the games, assets and save data in their
+existing locations. To roll back, stop the loop, restore both backup files,
+and restart the getty.
+
+With ffmpeg on the kiosk, use this command on the desktop for a direct menu
+capture, then compare it with a photo from the desktop webcam pointed at the CRT.
+
+```sh
+ssh root@192.168.1.7 'ffmpeg -v error -f fbdev -i /dev/fb0 -frames:v 1 -f image2pipe -vcodec png -' > /tmp/kiosk-fb.png
+fswebcam -d /dev/video0 -r 1280x720 --no-banner /tmp/kiosk-crt.jpg
+```
 
 ### Access requirements
 
@@ -253,6 +313,7 @@ current directory.
 ```toml
 [launcher]
 keepLauncherRunning = true
+kioskMode = false
 
 [display]
 backend = "kmsdrm"
@@ -286,8 +347,10 @@ background_dim = 40
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `launcher.keepLauncherRunning` | `true` | `true` selects Mode A, `false` selects Mode B. See [the two launch modes](#the-two-launch-modes). The spelling is exact. |
-| `display.backend` | `"kmsdrm"` | SDL video driver name, or `"auto"` to let SDL choose. `SDL_VIDEODRIVER` overrides it. |
-| `display.fullscreen` | `true` | Use the display's current mode. `false` opens a 1280x720 resizable window, useful when developing on a desktop with `backend = "x11"` or `"wayland"`. |
+| `launcher.kioskMode` | `true` | `false` lets `ESC` end the menu and stop `scripts/kiosk-loop.sh`. `true` makes `ESC` only restart the menu, so the kiosk must be stopped from outside. See [Stopping the loop](#stopping-the-loop). The shipped `config.toml` sets `false`, while a configuration without this key stays locked down. The spelling is exact. |
+| `display.backend` | `"kmsdrm"` | Use `"fbdev"` for the Linux framebuffer, an SDL video driver such as `"kmsdrm"`, or `"auto"`. `SDL_VIDEODRIVER` overrides it. |
+| `display.fullscreen` | `true` | Use the display's current mode. The fbdev backend always uses the current framebuffer size. `false` opens a 1280x720 resizable window, useful when developing on a desktop with `backend = "x11"` or `"wayland"`. |
+| `display.overscan_percent` | `0` | Reserve this percentage of the width and height on each corresponding edge. Range 0–15. |
 | `display.font` | `"assets/fonts/Lato-Regular.ttf"` | TrueType font. If unreadable, common system fonts are tried, and failing that the menu runs without text. Use a font covering your titles' alphabets. |
 | `storage.database` | `"data/stats.sqlite"` | SQLite file. Its directory is created when missing. |
 | `games.directory` | `"games"` | Directory containing one subdirectory per game. |
@@ -592,6 +655,10 @@ kiosk's own terminal, `Ctrl+C` does the same if a keyboard is attached. Do not
 kill the launcher directly during a game in Mode A, as the game would be left
 running with no launcher.
 
+With `kioskMode = false`, pressing `ESC` in the menu also ends the loop. With
+`kioskMode = true`, `ESC` only restarts the menu. `pkill kioskgamemenu` then restarts
+it too, because the loop keeps running, so use `kiosk-loop.sh stop` to end the loop.
+
 ### Starting automatically (example)
 
 Nothing in this project enables a service. To start the loop on `tty1` for a
@@ -628,11 +695,13 @@ loop again. Test this with a keyboard and a second way in, such as SSH, before r
 | 2 | Bad command line, unknown game, or invalid configuration |
 | 3 | SDL or the display could not be initialised at startup |
 | 4 | The display could not be restored after a game (Mode A) |
+| 120 | `ESC` was pressed with `kioskMode = false`; `scripts/kiosk-loop.sh` stops |
 | 126, 127 | The game could not be executed (127: file or interpreter not found) |
 
 In Mode B a successful `exec` means the game *is* the process, so the game's own
 exit status is what the supervisor sees, and a game killed by a signal appears as
-128 plus the signal number. The script logs each status and restarts either way.
+128 plus the signal number. The script logs each status and restarts either way,
+except that a game exiting with status 120 in Mode B ends the loop, as `ESC` would.
 
 ## Testing without an emulator
 
@@ -711,25 +780,23 @@ If the log shows `display ready` and the music plays, but the screen does not ch
 the display is rejecting the framebuffer. The log says
 `the display rejected the first frame: Could not set videomode on CRTC`.
 
-SDL 3.4 always asks for an ARGB framebuffer, and some display planes do not accept
+SDL 3.4 always tries an ARGB framebuffer first, and some display planes do not accept
 one. `virtio-gpu`, as used by QEMU and libvirt virtual machines, accepts only XRGB.
-To check what a plane accepts:
+The launcher handles this itself, with no wrapper or environment variable:
+`src/kms_format.rs` exports an `ioctl` that registers ARGB framebuffers as XRGB. The
+alpha channel of a primary plane has no effect, so the picture is the same. It applies
+only to the launcher's own process, so games never inherit it.
+
+If the warning still appears, the plane refuses XRGB as well, or the executable lost
+its export. To check both:
 
 ```sh
 modetest -M virtio_gpu -p | grep formats
+nm -D --defined-only kioskgamemenu | grep -w ioctl
 ```
 
-The launcher cannot change this through SDL. It needs a small `LD_PRELOAD` shim that
-rewrites the format, and it must apply to the whole launcher. If your system has
-such a wrapper, for example one named `sdl-kms-run`, start the launcher through it:
-
-```sh
-sdl-kms-run ./kioskgamemenu --config config.toml
-sdl-kms-run scripts/kiosk-loop.sh
-```
-
-Emulators inherit the shim, which is harmless to those tested. No shim is included
-in this project.
+Replace `virtio_gpu` with your driver's name. The second command must print a line. A
+build that skips `build.rs` will not export the symbol.
 
 ### Failed DRM/KMS initialization
 
@@ -829,8 +896,7 @@ Statistics problems never stop a game, and show as log warnings.
 
 **Tested on Arch Linux** in a libvirt virtual machine: `virtio-gpu` KMS, an emulated
 HDA sound card on plain ALSA with no PipeWire, `sdl2-compat` 2.32.74 on SDL 3.4.18,
-and `sdl2_mixer` 2.8.2, run on a text console through the XRGB wrapper described in
-[Troubleshooting](#the-menu-runs-but-the-console-stays-on-screen). The binary was
+and `sdl2_mixer` 2.8.2, run on a text console. The binary was
 built on Debian 13 with Rust 1.85. Verified by reading DRM and ALSA state from the
 kernel, by screenshots of the virtual display, and by analysing the mixed audio
 written to a file:
@@ -842,6 +908,13 @@ written to a file:
 - Selection sounds, launch sound, music fade and music restart in the mixed output
 - All listed audio formats, and every missing or invalid asset case
 - Navigation and hotplug through a virtual controller
+
+Those checks predate the built-in format handling described in
+[Troubleshooting](#the-menu-runs-but-the-console-stays-on-screen) and ran through a
+temporary XRGB `LD_PRELOAD` wrapper. With the built-in handling and no wrapper, the
+menu showing on `virtio-gpu` and `ESC` with `kioskMode = false` ending the menu and
+the loop have been verified. `ESC` with `kioskMode = true` and launching a game
+have not been re-checked yet.
 
 **Not yet tested:**
 

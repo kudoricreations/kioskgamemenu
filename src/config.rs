@@ -50,9 +50,11 @@ impl Default for LauncherConfig {
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DisplayConfig {
-    /// SDL video driver name such as `kmsdrm`, or `auto` to let SDL choose.
+    /// Native `fbdev`, an SDL driver name such as `kmsdrm`, or `auto`.
     pub backend: String,
     pub fullscreen: bool,
+    /// Percentage of the output reserved on each edge for overscan.
+    pub overscan_percent: u32,
     /// TrueType font for all text. System fonts are tried if it cannot be read.
     pub font: PathBuf,
 }
@@ -62,6 +64,7 @@ impl Default for DisplayConfig {
         Self {
             backend: "kmsdrm".into(),
             fullscreen: true,
+            overscan_percent: 0,
             font: "assets/fonts/Lato-Regular.ttf".into(),
         }
     }
@@ -179,8 +182,11 @@ impl Config {
         let backend = &self.display.backend;
         if backend.is_empty() || backend.contains(char::is_whitespace) {
             return Err(format!(
-                "display.backend must be an SDL video driver name or \"auto\", got {backend:?}"
+                "display.backend must be \"fbdev\", an SDL video driver name, or \"auto\", got {backend:?}"
             ));
+        }
+        if self.display.overscan_percent > 15 {
+            return Err("display.overscan_percent must be between 0 and 15".into());
         }
         let paths = [
             ("display.font", &self.display.font),
@@ -288,6 +294,14 @@ mod tests {
         let config = parse(text).unwrap();
         assert!(config.launcher.keep_launcher_running);
         assert_eq!(config.display.backend, "kmsdrm");
+    }
+
+    #[test]
+    fn kiosk_mode_is_read_and_stays_locked_down_when_absent() {
+        let config = parse("[launcher]\nkioskMode = false\n").unwrap();
+        assert!(!config.launcher.kiosk_mode);
+        let config = parse("[launcher]\nkeepLauncherRunning = false\n").unwrap();
+        assert!(config.launcher.kiosk_mode);
     }
 
     #[test]

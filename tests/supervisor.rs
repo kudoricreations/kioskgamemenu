@@ -94,6 +94,16 @@ fn restarts_after_any_exit_and_passes_the_config() {
 }
 
 #[test]
+fn a_user_quit_ends_the_loop_without_a_restart() {
+    let kiosk = Loop::new("exit 120");
+    let mut supervisor = kiosk.start();
+    let status = wait_with_timeout(&mut supervisor).expect("loop kept running");
+    assert!(status.success());
+    assert_eq!(kiosk.runs(), 1);
+    assert!(!kiosk.path("data/kiosk.pid").exists());
+}
+
+#[test]
 fn recovers_from_a_fatal_launcher_error() {
     let kiosk = Loop::new("[ \"$(wc -l <runs)\" -gt 1 ] && exec sleep 30\nexit 4");
     let mut supervisor = kiosk.start();

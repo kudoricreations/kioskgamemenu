@@ -1,10 +1,10 @@
-//! The SDL session: display, input loop and drawing.
+//! The menu session: display, input loop and drawing.
 //!
 //! [`run_session`] owns every SDL object as a local variable. Returning from
 //! it therefore drops them all and ends in `SDL_Quit`, which closes the DRM
 //! file descriptor and so releases DRM master. Hiding or minimising the window
-//! would not do that. The launcher relies on this: by the time `run_session`
-//! returns, the display is free for the emulator.
+//! would not do that. In framebuffer mode, the session also restores the
+//! VT and unmaps the framebuffer before handing the display to the emulator.
 //!
 //! Local variables drop in reverse declaration order, so the declaration order
 //! in `run_session` also guarantees textures die before their renderer and the
@@ -15,19 +15,19 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use sdl2::VideoSubsystem;
 use sdl2::event::{Event, WindowEvent};
 use sdl2::hint;
 use sdl2::image::{InitFlag, LoadSurface};
 use sdl2::pixels::{Color, PixelFormatEnum};
 use sdl2::rect::Rect;
-use sdl2::render::{BlendMode, Texture, TextureCreator, WindowCanvas};
+use sdl2::render::{BlendMode, Canvas, RenderTarget, Texture, TextureCreator, WindowCanvas};
 use sdl2::surface::Surface;
 use sdl2::ttf::{Font, Sdl2TtfContext};
-use sdl2::video::WindowContext;
+use sdl2::{Sdl, VideoSubsystem};
 
 use crate::audio::Audio;
 use crate::config::{AppearanceConfig, Config};
+use crate::fbdev::Framebuffer;
 use crate::gamepad::{Action, Input};
 use crate::launcher::LaunchPlan;
 use crate::menu::{Area, Layout, MenuState, cover_crop, fit_inside};
@@ -96,7 +96,11 @@ pub fn run_session(
     // through the hint rather than the environment keeps the setting out of
     // the game's environment, and sdl2-compat forwards it to SDL3. A
     // SDL_VIDEODRIVER environment variable takes priority over this hint.
-    if config.display.backend != "auto" {
+    let framebuffer =
+        config.display.backend == "fbdev" && std::env::var_os("SDL_VIDEODRIVER").is_none();
+    if framebuffer {
+        hint::set("SDL_VIDEODRIVER", "dummy");
+    } else if config.display.backend != "auto" && config.display.backend != "fbdev" {
         hint::set("SDL_VIDEODRIVER", &config.display.backend);
     }
     hint::set("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", "1");
@@ -106,9 +110,6 @@ pub fn run_session(
     let video = sdl
         .video()
         .map_err(|e| format!("video initialization failed: {e}"))?;
-    let controllers = sdl
-        .game_controller()
-        .map_err(|e| format!("controller initialization failed: {e}"))?;
     let _image = sdl2::image::init(InitFlag::PNG | InitFlag::JPG)
         .inspect_err(|e| log_warn!("some image formats are unavailable: {e}"))
         .ok();
@@ -116,22 +117,65 @@ pub fn run_session(
         .inspect_err(|e| log_warn!("font support unavailable, text disabled: {e}"))
         .ok();
 
-    let canvas = create_canvas(&video, config.display.fullscreen)?;
-    log_info!(
-        "display ready: driver {}, renderer {}, output {:?}",
-        video.current_video_driver(),
-        canvas.info().name,
-        canvas.output_size().unwrap_or_default(),
-    );
-    sdl.mouse().show_cursor(false);
+    let resources = SessionResources {
+        sdl: &sdl,
+        config,
+        ttf: ttf.as_ref(),
+    };
+    if framebuffer {
+        let (fb, surface) = Framebuffer::open()?;
+        let canvas = surface.into_canvas()?;
+        log_info!("display ready: fbdev, output {:?}", canvas.output_size()?);
+        let creator = canvas.texture_creator();
+        let renderer = Renderer::new(canvas, &creator, resources.ttf, config);
+        run_menu(
+            resources,
+            renderer,
+            menu,
+            on_select,
+            Some(fb),
+            |fb, canvas| {
+                fb.present(canvas.surface());
+            },
+        )
+    } else {
+        let canvas = create_canvas(&video, config.display.fullscreen)?;
+        log_info!(
+            "display ready: driver {}, renderer {}, output {:?}",
+            video.current_video_driver(),
+            canvas.info().name,
+            canvas.output_size().unwrap_or_default(),
+        );
+        sdl.mouse().show_cursor(false);
+        let creator = canvas.texture_creator();
+        let renderer = Renderer::new(canvas, &creator, resources.ttf, config);
+        run_menu(resources, renderer, menu, on_select, None, |_, _| {})
+    }
+}
 
-    let creator = canvas.texture_creator();
+struct SessionResources<'a> {
+    sdl: &'a Sdl,
+    config: &'a Config,
+    ttf: Option<&'a Sdl2TtfContext>,
+}
+
+fn run_menu<T: RenderTarget>(
+    resources: SessionResources<'_>,
+    mut renderer: Renderer<'_, '_, T>,
+    menu: &mut MenuState,
+    on_select: &mut dyn FnMut(&mut MenuState) -> Option<LaunchPlan>,
+    mut framebuffer: Option<Framebuffer>,
+    present: impl Fn(&Framebuffer, &Canvas<T>),
+) -> Result<SessionEnd, String> {
+    let sdl = resources.sdl;
+    let controllers = sdl
+        .game_controller()
+        .map_err(|e| format!("controller initialization failed: {e}"))?;
     let mut event_pump = sdl
         .event_pump()
         .map_err(|e| format!("event initialization failed: {e}"))?;
     let mut input = Input::new(controllers);
-    let mut renderer = Renderer::new(canvas, &creator, ttf.as_ref(), config);
-    let audio = Audio::open(&sdl, &config.audio);
+    let audio = Audio::open(sdl, &resources.config.audio);
     if let Some(audio) = &audio {
         audio.start_music();
     }
@@ -142,9 +186,10 @@ pub fn run_session(
     let mut dirty = true;
     let mut events = Vec::new();
     let mut actions = Vec::new();
+    let mut active = true;
 
     let end = 'session: loop {
-        let timeout = if dirty {
+        let timeout = if dirty && active {
             0
         } else if input.is_repeating() {
             10
@@ -153,6 +198,16 @@ pub fn run_session(
         };
         events.extend(event_pump.wait_event_timeout(timeout));
         events.extend(event_pump.poll_iter());
+        if let Some(fb) = &mut framebuffer {
+            let was_active = active;
+            active = fb.active();
+            if active {
+                dirty |= !was_active;
+                fb.keyboard_events(&mut events);
+            } else if was_active {
+                fb.release_keys(&mut events);
+            }
+        }
 
         let now = started.elapsed().as_millis() as u64;
         let connected = input.connected();
@@ -179,6 +234,9 @@ pub fn run_session(
 
         let mut selection_moved = false;
         for action in actions.drain(..) {
+            if !active {
+                continue;
+            }
             dirty = true;
             match action {
                 Action::Navigate(nav) => selection_moved |= menu.navigate(nav),
@@ -212,11 +270,14 @@ pub fn run_session(
             }
         }
 
-        if dirty {
+        if dirty && active {
             if first_frame {
                 sdl2::clear_error();
             }
             dirty = renderer.render(menu, input.connected());
+            if let Some(fb) = framebuffer.as_ref().filter(|fb| fb.active()) {
+                present(fb, &renderer.canvas);
+            }
             if first_frame {
                 first_frame = false;
                 // Presenting cannot report failure, so a display that rejects
@@ -343,14 +404,15 @@ struct TextKey {
     max_width: u32,
 }
 
-struct Renderer<'c, 't> {
-    canvas: WindowCanvas,
-    creator: &'c TextureCreator<WindowContext>,
+struct Renderer<'c, 't, T: RenderTarget> {
+    canvas: Canvas<T>,
+    creator: &'c TextureCreator<T::Context>,
     ttf: Option<&'t Sdl2TtfContext>,
     font_path: PathBuf,
     fonts: Option<Fonts<'t>>,
     platforms_directory: PathBuf,
     appearance: &'t AppearanceConfig,
+    overscan_percent: u32,
     layout: Option<Layout>,
     /// The outer `Option` means "not loaded yet", the inner one "no image".
     background: Option<Option<Texture<'c>>>,
@@ -361,10 +423,10 @@ struct Renderer<'c, 't> {
     frame: u64,
 }
 
-impl<'c, 't> Renderer<'c, 't> {
+impl<'c, 't, T: RenderTarget> Renderer<'c, 't, T> {
     fn new(
-        mut canvas: WindowCanvas,
-        creator: &'c TextureCreator<WindowContext>,
+        mut canvas: Canvas<T>,
+        creator: &'c TextureCreator<T::Context>,
         ttf: Option<&'t Sdl2TtfContext>,
         config: &'t Config,
     ) -> Self {
@@ -377,6 +439,7 @@ impl<'c, 't> Renderer<'c, 't> {
             fonts: None,
             platforms_directory: config.games.platforms_directory.clone(),
             appearance: &config.appearance,
+            overscan_percent: config.display.overscan_percent,
             layout: None,
             background: None,
             banner: None,
@@ -396,8 +459,7 @@ impl<'c, 't> Renderer<'c, 't> {
     }
 
     /// Recomputes geometry when the output size changes.
-    fn update_layout(&mut self, menu: &mut MenuState) -> Layout {
-        let (width, height) = self.canvas.output_size().unwrap_or(WINDOWED_SIZE);
+    fn update_layout(&mut self, menu: &mut MenuState, width: u32, height: u32) -> Layout {
         if self.banner.is_none() {
             let path = &self.appearance.banner;
             self.banner = Some(self.load_image(path, MAX_BANNER_SIDE));
@@ -419,9 +481,22 @@ impl<'c, 't> Renderer<'c, 't> {
     /// another frame is needed.
     fn render(&mut self, menu: &mut MenuState, controllers: usize) -> bool {
         self.frame += 1;
-        let layout = self.update_layout(menu);
-        self.canvas.set_draw_color(BACKGROUND);
-        self.canvas.clear();
+        let (width, height) = self.canvas.output_size().unwrap_or(WINDOWED_SIZE);
+        let x = width * self.overscan_percent / 100;
+        let y = height * self.overscan_percent / 100;
+        let (width, height) = (width - 2 * x, height - 2 * y);
+        if self.overscan_percent > 0 {
+            self.canvas.set_draw_color(Color::BLACK);
+            self.canvas.clear();
+            let viewport = Rect::new(x as i32, y as i32, width, height);
+            self.canvas.set_viewport(viewport);
+            self.canvas.set_draw_color(BACKGROUND);
+            let _ = self.canvas.fill_rect(None);
+        } else {
+            self.canvas.set_draw_color(BACKGROUND);
+            self.canvas.clear();
+        }
+        let layout = self.update_layout(menu, width, height);
         self.draw_background(layout);
 
         let loading = if menu.is_empty() {

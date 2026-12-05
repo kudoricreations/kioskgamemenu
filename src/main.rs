@@ -21,6 +21,7 @@ macro_rules! log_warn { ($($arg:tt)*) => { crate::log_line("warning", format_arg
 
 mod audio;
 mod config;
+mod fbdev;
 mod game;
 mod gamepad;
 mod graphics;

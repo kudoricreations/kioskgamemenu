@@ -3,7 +3,7 @@ name = "kioskgamemenu"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
-description = "Fullscreen, gamepad-controlled game launcher for Linux kiosks using SDL2 on DRM/KMS"
+description = "Fullscreen, gamepad-controlled game launcher for Linux kiosks using fbdev or SDL2 on DRM/KMS"
 license = "GPL-3.0-only"
 readme = "README.md"
 
@@ -16,6 +16,9 @@ sdl2 = { version = "0.38", default-features = false, features = ["image", "mixer
 rusqlite = { version = "0.40", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 toml = "1"
+
+[build-dependencies]
+cc = "1"
 
 [dev-dependencies]
 tempfile = "3"

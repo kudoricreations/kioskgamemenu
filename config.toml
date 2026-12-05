@@ -11,10 +11,12 @@ keepLauncherRunning = true
 kioskMode = false
 
 [display]
-# SDL video driver. "kmsdrm" drives the display directly from a Linux TTY.
+# "fbdev" writes to the Linux framebuffer. "kmsdrm" uses SDL DRM/KMS.
 # "auto" lets SDL choose. The SDL_VIDEODRIVER environment variable overrides this.
 backend = "kmsdrm"
 fullscreen = true
+# Reserve a percentage of each edge for CRT overscan (0 to 15).
+# overscan_percent = 6
 # font = "assets/fonts/Lato-Regular.ttf"
 
 [storage]
