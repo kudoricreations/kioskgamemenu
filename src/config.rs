@@ -15,6 +15,7 @@ use crate::menu::SortMode;
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub launcher: LauncherConfig,
+    pub attract_mode: AttractModeConfig,
     pub display: DisplayConfig,
     pub layout: LayoutConfig,
     pub storage: StorageConfig,
@@ -25,6 +26,39 @@ pub struct Config {
     /// Problems that were corrected automatically, for the caller to log.
     #[serde(skip)]
     pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AttractSelection {
+    Fixed,
+    #[default]
+    RandomAll,
+    RandomPlatform,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AttractModeConfig {
+    pub enabled: bool,
+    pub menu_idle_seconds: u64,
+    pub selection: AttractSelection,
+    pub game_id: String,
+    pub platform: String,
+    pub game_idle_exit_seconds: u64,
+}
+
+impl Default for AttractModeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            menu_idle_seconds: 180,
+            selection: AttractSelection::RandomAll,
+            game_id: String::new(),
+            platform: String::new(),
+            game_idle_exit_seconds: 300,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -191,6 +225,26 @@ impl Config {
     }
 
     fn validate(&self) -> Result<(), String> {
+        let attract = &self.attract_mode;
+        if attract.enabled {
+            if attract.menu_idle_seconds == 0 {
+                return Err("attract_mode.menu_idle_seconds must be positive".into());
+            }
+            if attract.game_idle_exit_seconds > 0 && !self.launcher.keep_launcher_running {
+                return Err("attract_mode.game_idle_exit_seconds requires launcher.keepLauncherRunning = true (or set game_idle_exit_seconds = 0)".into());
+            }
+            match attract.selection {
+                AttractSelection::Fixed if attract.game_id.trim().is_empty() => {
+                    return Err("attract_mode.game_id is required for fixed selection".into());
+                }
+                AttractSelection::RandomPlatform if attract.platform.trim().is_empty() => {
+                    return Err(
+                        "attract_mode.platform is required for random_platform selection".into(),
+                    );
+                }
+                _ => {}
+            }
+        }
         let backend = &self.display.backend;
         if backend.is_empty() || backend.contains(char::is_whitespace) {
             return Err(format!(
@@ -340,6 +394,7 @@ mod tests {
     #[test]
     fn empty_file_uses_defaults() {
         let config = parse("").unwrap();
+        assert!(!config.attract_mode.enabled);
         assert!(config.launcher.keep_launcher_running);
         assert_eq!(config.display.backend, "kmsdrm");
         assert!(config.display.fullscreen);
@@ -348,6 +403,37 @@ mod tests {
             config.storage.database,
             Path::new("/opt/kiosk/data/stats.sqlite")
         );
+    }
+
+    #[test]
+    fn attract_mode_validates_timeouts_selection_and_launch_mode() {
+        let mut defaults = "[attract_mode]\nenabled = true\n".to_owned();
+        let default_config = parse(&defaults).unwrap();
+        assert_eq!(
+            default_config.attract_mode.selection,
+            AttractSelection::RandomAll
+        );
+        assert_eq!(default_config.attract_mode.menu_idle_seconds, 180);
+        assert_eq!(default_config.attract_mode.game_idle_exit_seconds, 300);
+        for invalid in [
+            "menu_idle_seconds = 0",
+            "game_idle_exit_seconds = -1",
+            "selection = 'random'",
+            "selection = 'fixed'",
+            "selection = 'random_platform'",
+            "menuIdleSeconds = 10",
+        ] {
+            assert!(parse(&format!("{defaults}{invalid}")).is_err(), "{invalid}");
+        }
+        defaults.push_str("[launcher]\nkeepLauncherRunning = false");
+        assert!(
+            parse(&defaults)
+                .unwrap_err()
+                .contains("keepLauncherRunning")
+        );
+        defaults = defaults.replace("[launcher]", "game_idle_exit_seconds = 0\n[launcher]");
+        assert!(parse(&defaults).is_ok());
+        assert!(parse("[attract_mode]\nenabled = false\nselection = 'fixed'").is_ok());
     }
 
     #[test]

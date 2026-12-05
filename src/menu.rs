@@ -169,6 +169,10 @@ impl MenuState {
         self.game_at(self.selected)
     }
 
+    pub fn games(&self) -> &[Game] {
+        &self.games
+    }
+
     pub fn game_at(&self, position: usize) -> Option<&Game> {
         self.order.get(position).map(|&index| &self.games[index])
     }

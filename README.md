@@ -267,6 +267,60 @@ The HP kiosk uses 2×2 with a 6% inset at 640×480. Run
 binary, grid configuration and assets. See the [kiosk setup](KIOSK-SETUP.md)
 and [asset sources](assets/SOURCES.md) for the deployment and file mapping.
 
+### Attract mode
+
+Attract mode starts a game after the interactive menu has been idle. It is
+disabled by default. For a 3-minute menu timeout and a 5-minute gameplay idle
+timeout, use the following settings.
+
+```toml
+[attract_mode]
+enabled = true
+menu_idle_seconds = 180
+selection = "random_all"
+game_id = ""
+platform = ""
+game_idle_exit_seconds = 300
+```
+
+| Key | Default | Behavior |
+| --- | --- | --- |
+| `enabled` | `false` | Enables automatic launches from the interactive menu. |
+| `menu_idle_seconds` | `180` | Positive number of seconds without menu input before launching. |
+| `selection` | `"random_all"` | `fixed` selects one game, `random_all` draws from the library, and `random_platform` draws from one platform. Random selections skip games that fail launch validation and avoid the last demo when another game qualifies. |
+| `game_id` | `""` | Required for `fixed`. Use the `id` from the game's `game.toml`. |
+| `platform` | `""` | Required for `random_platform`. Use the `platform` from `game.toml`, such as `snes`. |
+| `game_idle_exit_seconds` | `300` | Consecutive seconds without meaningful gameplay input before shutdown. Set to `0` to disable automatic shutdown. |
+
+The menu starts a fresh idle interval each time it returns. If selection fails,
+it logs a warning and waits another menu idle interval before retrying. Automatic
+launches are excluded from play counts and recency, including demos that a
+player takes over. Emulator exit shortcuts are available during demos.
+
+A positive gameplay timeout requires `launcher.keepLauncherRunning = true`.
+With the timeout set to zero, either launch mode works. In process replacement
+mode, the supervisor brings back the menu after each game exits. Random selection
+in that mode remembers the previous demo in a `.last-attract` file next to the
+configured statistics database.
+
+During supervised demos, the launcher reads keyboard and controller events
+through nonexclusive Linux evdev descriptors. Held controls count as activity.
+Small analog movements inside the dead zone do not. The kiosk account needs
+read access to the relevant input devices. If input coverage is incomplete,
+the launcher defers shutdown until it can measure a full idle interval.
+
+At the timeout, the launcher sends SIGTERM to the game's process group and
+waits up to five seconds before sending SIGKILL if necessary. Save flushing
+depends on the emulator and core. An emulator that requires forced shutdown can
+lose unsaved progress. Set the gameplay timeout to zero for unattended games
+that should only be closed through their own exit controls.
+
+On the HP laptop, run
+`./scripts/deploy-hp-kiosk.sh root@192.168.1.7 --attract-only` to install the
+binary and enable the production settings above. The script backs up the files
+it replaces and keeps the target's existing layout and media. A third argument
+can supply a temporary TOML file containing just the `[attract_mode]` table.
+
 ### Access requirements
 
 **Foreground TTY.** KMSDRM needs DRM master, so the launcher must run on the

@@ -36,6 +36,14 @@ platforms_directory = "platforms"
 # name_asc, name_desc, most_played or recently_played
 sort = "name_asc"
 
+[attract_mode]
+enabled = false
+menu_idle_seconds = 180
+selection = "random_all" # fixed, random_all or random_platform
+game_id = ""             # Game ID for fixed selection
+platform = ""            # Platform ID for random_platform selection
+game_idle_exit_seconds = 300 # 0 disables automatic game termination
+
 # Everything below is optional. A missing file just means that sound or image
 # is left out, so these can be replaced at any time without recompiling.
 

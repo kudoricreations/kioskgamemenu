@@ -20,7 +20,7 @@ struct fb_format {
 struct fbdev {
     int tty, fd, kd_mode, keyboard_mode, vt;
     int restore_termios, restore_keyboard, restore_display;
-    unsigned int extended_bytes;
+    unsigned int extended_bytes, extended_code, extended_up;
     struct termios termios;
     struct fb_var_screeninfo var;
     struct fb_fix_screeninfo fix;
@@ -50,6 +50,14 @@ int kiosk_fb_active(const struct fbdev *fb)
     if (ioctl(fb->tty, VT_GETSTATE, &state) < 0)
         return -1;
     return state.v_active == fb->vt;
+}
+
+int kiosk_console_active(int tty)
+{
+    unsigned int device;
+    struct vt_stat state;
+    return ioctl(tty, TIOCGDEV, &device) == 0 && major(device) == 4 &&
+           ioctl(tty, VT_GETSTATE, &state) == 0 && state.v_active == minor(device);
 }
 
 static uint32_t color_mask(struct fb_bitfield field, uint32_t bpp)
@@ -143,17 +151,21 @@ void kiosk_fb_present(const struct fbdev *fb, const uint8_t *pixels, uint32_t pi
     }
 }
 
-/* Supported keys fit the one-byte medium-raw encoding. Skip extended keys. */
+/* Return the medium-raw key code and its release flag in bit zero. */
 int kiosk_fb_key(struct fbdev *fb)
 {
     uint8_t byte;
     while (read(fb->tty, &byte, 1) == 1) {
         if (fb->extended_bytes) {
-            fb->extended_bytes--;
+            fb->extended_code = (fb->extended_code << 7) | (byte & 127);
+            if (--fb->extended_bytes == 0)
+                return (fb->extended_code << 1) | fb->extended_up;
         } else if ((byte & 127) == 0) {
             fb->extended_bytes = 2;
+            fb->extended_code = 0;
+            fb->extended_up = byte >> 7;
         } else {
-            return byte;
+            return ((byte & 127) << 1) | (byte >> 7);
         }
     }
     return -1;

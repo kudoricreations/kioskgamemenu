@@ -2,6 +2,7 @@
 //! `--launch` exercises the menu's launch path without needing a display.
 
 use std::fs;
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -42,11 +43,17 @@ impl Kiosk {
     }
 
     fn command(&self, id: &str) -> Command {
+        let mut command = self.interactive_command();
+        command.args(["--launch", id]);
+        command
+    }
+
+    fn interactive_command(&self) -> Command {
         let mut command = Command::new(LAUNCHER);
         command
             .arg("--config")
             .arg(self.dir.path().join("config.toml"))
-            .args(["--launch", id])
+            .env("SDL_VIDEODRIVER", "dummy")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             // No part of this may depend on the working directory.
@@ -72,6 +79,111 @@ impl Kiosk {
             )
             .unwrap_or(0)
     }
+}
+
+#[test]
+fn random_attract_in_exec_mode_remembers_the_previous_demo_without_counting_it() {
+    let kiosk = Kiosk::new(false);
+    let config = kiosk.dir.path().join("config.toml");
+    let mut config = fs::OpenOptions::new().append(true).open(config).unwrap();
+    write!(
+        config,
+        "\n[audio]\nenabled = false\n[attract_mode]\nenabled = true\nmenu_idle_seconds = 1\ngame_idle_exit_seconds = 0\n"
+    )
+    .unwrap();
+    for id in ["first", "second"] {
+        kiosk.add_game(
+            id,
+            &format!("executable = \"/usr/bin/echo\"\nargs = [\"{id}\"]\n"),
+        );
+    }
+    let first = kiosk.interactive_command().output().unwrap();
+    let second = kiosk.interactive_command().output().unwrap();
+    assert!(first.status.success(), "{}", stderr(&first));
+    assert!(second.status.success(), "{}", stderr(&second));
+    assert_ne!(stdout(&first), stdout(&second));
+    for id in ["first", "second"] {
+        assert_eq!(kiosk.launch_count(id), 0);
+    }
+}
+
+#[test]
+fn failed_attract_selection_leaves_the_menu_running_and_waits_before_retrying() {
+    let kiosk = Kiosk::new(true);
+    let config = kiosk.dir.path().join("config.toml");
+    let mut config = fs::OpenOptions::new().append(true).open(config).unwrap();
+    write!(
+        config,
+        "\n[audio]\nenabled = false\n[attract_mode]\nenabled = true\nmenu_idle_seconds = 1\nselection = 'fixed'\ngame_id = 'missing'\n"
+    )
+    .unwrap();
+    let log = kiosk.dir.path().join("log");
+    let mut child = kiosk
+        .interactive_command()
+        .stderr(fs::File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
+    let warning = "cannot start attract mode: unknown game ID";
+    let count = || fs::read_to_string(&log).unwrap().matches(warning).count();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while count() == 0 && Instant::now() < deadline {
+        sleep(Duration::from_millis(20));
+    }
+    sleep(Duration::from_millis(250));
+    let initial = count();
+    while count() < 2 && Instant::now() < deadline {
+        sleep(Duration::from_millis(20));
+    }
+    let later = count();
+    let running = child.try_wait().unwrap().is_none();
+    if running {
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+    assert!(running);
+    assert_eq!(initial, 1);
+    assert_eq!(later, 2);
+}
+
+#[test]
+fn supervisor_stop_reaps_a_supervised_game_that_ignores_sigterm() {
+    let kiosk = Kiosk::new(true);
+    let root = kiosk.dir.path();
+    let mut config = fs::OpenOptions::new()
+        .append(true)
+        .open(root.join("config.toml"))
+        .unwrap();
+    write!(
+        config,
+        "\n[audio]\nenabled = false\n[attract_mode]\nenabled = true\nmenu_idle_seconds = 1\n"
+    )
+    .unwrap();
+    kiosk.add_game(
+        "stubborn",
+        r#"executable = "/bin/sh"
+args = ["-c", "trap '' TERM; echo $$ > game.pid; exec sleep 30"]
+"#,
+    );
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/kiosk-loop.sh");
+    let mut supervisor = Command::new(script);
+    supervisor
+        .env("KIOSK_APP_DIR", root)
+        .env("KIOSK_BIN", LAUNCHER)
+        .env("SDL_VIDEODRIVER", "dummy");
+    let mut running = supervisor.spawn().unwrap();
+    let pid_file = kiosk.game_dir("stubborn").join("game.pid");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !pid_file.is_file() && Instant::now() < deadline {
+        sleep(Duration::from_millis(20));
+    }
+    let stopped = supervisor.arg("stop").output().unwrap();
+    assert!(stopped.status.success(), "{}", stderr(&stopped));
+    assert!(running.wait().unwrap().success());
+    let game_pid = fs::read_to_string(pid_file).expect("the supervised game started");
+    assert!(!Path::new("/proc").join(game_pid.trim()).exists());
+    let log = fs::read_to_string(root.join("data/kiosk.log")).unwrap();
+    assert!(log.contains("kiosk stop requested: stopping stubborn"));
+    assert!(log.contains("stubborn finished: signal: 9"));
 }
 
 fn stdout(output: &Output) -> String {

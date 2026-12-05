@@ -65,11 +65,16 @@ stop_loop() {
     fi
     : >"$STOP_FILE" || return 1
 
-    # The loop's child is the launcher, or in exec mode the game itself. In
-    # child mode the game is one level further down and is signalled too, so
-    # that it is not left running without a launcher.
+    # The loop's child is the launcher, or in exec mode the game itself.
+    # A supervised demo has its own process group. Let the launcher stop it
+    # and reap it. Ordinary child games still receive SIGTERM directly.
     for child in $(pgrep -P "$pid"); do
-        pkill -TERM -P "$child"
+        for game in $(pgrep -P "$child"); do
+            group=$(ps -o pgid= -p "$game" 2>/dev/null | tr -d ' ')
+            if [ "$group" != "$game" ]; then
+                kill -TERM "$game" 2>/dev/null
+            fi
+        done
         kill -TERM "$child" 2>/dev/null
     done
 

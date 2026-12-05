@@ -3,7 +3,7 @@
 
 use std::env;
 use std::ffi::OsString;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::thread;
@@ -21,6 +21,7 @@ macro_rules! log_warn { ($($arg:tt)*) => { crate::log_line("warning", format_arg
 
 mod audio;
 mod config;
+mod evdev;
 mod fbdev;
 mod game;
 mod gamepad;
@@ -30,10 +31,10 @@ mod launcher;
 mod menu;
 mod statistics;
 
-use config::Config;
+use config::{AttractModeConfig, AttractSelection, Config};
 use game::{Discovery, Game};
 use graphics::SessionEnd;
-use launcher::LaunchPlan;
+use launcher::{ExitReason, LaunchPlan};
 use menu::MenuState;
 use statistics::StatsStore;
 
@@ -151,6 +152,54 @@ fn commit_launch(game: &Game, store: &StatsStore) -> Result<LaunchPlan, String> 
     Ok(plan)
 }
 
+fn select_attract_game(
+    config: &AttractModeConfig,
+    games: &[Game],
+    previous: Option<&str>,
+) -> Result<(String, LaunchPlan), String> {
+    let path = env::var_os("PATH");
+    let prepare =
+        |game: &Game| launcher::prepare(game, path.as_deref()).map(|plan| (game.id.clone(), plan));
+    if config.selection == AttractSelection::Fixed {
+        let game = games
+            .iter()
+            .find(|game| game.id == config.game_id)
+            .ok_or_else(|| format!("unknown game ID {:?}", config.game_id))?;
+        return prepare(game);
+    }
+
+    let mut candidates = Vec::new();
+    let mut fallback = None;
+    for game in games.iter().filter(|game| {
+        config.selection == AttractSelection::RandomAll || game.platform == config.platform
+    }) {
+        if let Ok(candidate) = prepare(game) {
+            if previous == Some(game.id.as_str()) {
+                fallback = Some(candidate);
+            } else {
+                candidates.push(candidate);
+            }
+        }
+    }
+    match candidates.len() {
+        0 => fallback.ok_or_else(|| match config.selection {
+            AttractSelection::RandomPlatform => {
+                format!("no launchable games for platform {:?}", config.platform)
+            }
+            _ => "no launchable games in the library".into(),
+        }),
+        1 => Ok(candidates.swap_remove(0)),
+        count => {
+            let mut random = [0; 8];
+            std::fs::File::open("/dev/urandom")
+                .and_then(|mut file| file.read_exact(&mut random))
+                .map_err(|e| format!("cannot choose a random game: {e}"))?;
+            let index = (u64::from_ne_bytes(random) % count as u64) as usize;
+            Ok(candidates.swap_remove(index))
+        }
+    }
+}
+
 fn warn_about_held_devices() {
     for device in launcher::held_devices() {
         log_warn!("still open after SDL shutdown, may block the game: {device}");
@@ -177,7 +226,7 @@ fn start_failure(plan: &LaunchPlan, error: &io::Error) -> Fatal {
 fn restore_session(
     config: &Config,
     menu: &mut MenuState,
-    on_select: &mut dyn FnMut(&mut MenuState) -> Option<LaunchPlan>,
+    on_select: &mut dyn FnMut(&mut MenuState, bool) -> Option<LaunchPlan>,
 ) -> Result<SessionEnd, Fatal> {
     let mut attempt = 1;
     loop {
@@ -204,11 +253,52 @@ fn run_menu(config: &Config, discovery: Discovery, store: &StatsStore) -> Result
     let skipped = discovery.errors.len();
     let mut menu = MenuState::new(discovery.games, stats, config.menu.sort, skipped);
 
-    let store = store.clone();
-    let mut on_select = move |menu: &mut MenuState| {
+    // Mode B loses in-memory state on exec. Keep just the last demo ID next to
+    // the database so the supervisor's next menu can exclude it.
+    let last_demo_path = (config.attract_mode.enabled
+        && !config.launcher.keep_launcher_running
+        && config.attract_mode.selection != AttractSelection::Fixed)
+        .then(|| {
+            let mut path = config.storage.database.as_os_str().to_owned();
+            path.push(".last-attract");
+            PathBuf::from(path)
+        });
+    let mut previous =
+        last_demo_path
+            .as_ref()
+            .and_then(|path| match std::fs::read_to_string(path) {
+                Ok(id) => Some(id),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => {
+                    log_warn!("cannot read the last attract-mode game: {e}");
+                    None
+                }
+            });
+    let mut on_select = |menu: &mut MenuState, automatic| {
+        if automatic {
+            return match select_attract_game(
+                &config.attract_mode,
+                menu.games(),
+                previous.as_deref(),
+            ) {
+                Ok((id, plan)) => {
+                    if let Some(path) = &last_demo_path {
+                        if let Err(e) = save_last_demo(path, &id) {
+                            log_warn!("cannot remember the last attract-mode game: {e}");
+                        }
+                    }
+                    previous = Some(id);
+                    Some(plan)
+                }
+                Err(e) => {
+                    log_warn!("cannot start attract mode: {e}");
+                    None
+                }
+            };
+        }
         let game = menu.selected_game()?;
         let id = game.id.clone();
-        match commit_launch(game, &store) {
+        match commit_launch(game, store) {
             Ok(plan) => {
                 menu.note_launch(&id, now());
                 Some(plan)
@@ -224,7 +314,7 @@ fn run_menu(config: &Config, discovery: Discovery, store: &StatsStore) -> Result
     let mut end = graphics::run_session(config, &mut menu, &mut on_select)
         .map_err(|e| Fatal::new(EXIT_DISPLAY_INIT, e))?;
     loop {
-        let plan = match end {
+        let (plan, automatic) = match end {
             SessionEnd::Quit => return Ok(0),
             SessionEnd::Escape if !config.launcher.kiosk_mode => return Ok(EXIT_USER_QUIT),
             SessionEnd::Escape => {
@@ -232,21 +322,35 @@ fn run_menu(config: &Config, discovery: Discovery, store: &StatsStore) -> Result
                 end = restore_session(config, &mut menu, &mut on_select)?;
                 continue;
             }
-            SessionEnd::Launch(plan) => plan,
+            SessionEnd::Launch { plan, automatic } => (plan, automatic),
         };
         // run_session has returned, so SDL has released the display.
         warn_about_held_devices();
 
+        if automatic {
+            log_info!("attract mode selected {}", plan.title);
+        }
         if !config.launcher.keep_launcher_running {
             return Err(replace_with_game(&plan));
         }
 
         log_info!("starting {}", plan.title);
-        match launcher::run_child(&plan) {
-            Ok(status) => {
+        let idle = Duration::from_secs(config.attract_mode.game_idle_exit_seconds);
+        let result = if automatic && !idle.is_zero() {
+            launcher::run_attract_child(&plan, idle)
+        } else {
+            launcher::run_child(&plan).map(|status| (status, ExitReason::Game))
+        };
+        match result {
+            Ok((status, reason)) => {
                 log_info!("{} finished: {status}", plan.title);
-                if let Some(message) = launcher::describe_exit(status) {
-                    menu.set_notice(message, true);
+                if reason == ExitReason::Stop {
+                    return Ok(0);
+                }
+                if reason == ExitReason::Game {
+                    if let Some(message) = launcher::describe_exit(status) {
+                        menu.set_notice(message, true);
+                    }
                 }
             }
             Err(e) => {
@@ -257,6 +361,18 @@ fn run_menu(config: &Config, discovery: Discovery, store: &StatsStore) -> Result
         }
         end = restore_session(config, &mut menu, &mut on_select)?;
     }
+}
+
+fn save_last_demo(path: &Path, id: &str) -> io::Result<()> {
+    let pending = path.with_extension(format!("last-attract.{}.tmp", std::process::id()));
+    let mut file = std::fs::File::create_new(&pending)?;
+    let written = file.write_all(id.as_bytes());
+    drop(file);
+    let result = written.and_then(|()| std::fs::rename(&pending, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(pending);
+    }
+    result
 }
 
 /// `--launch`: the launch path of the menu with no graphics involved. This is
@@ -393,5 +509,41 @@ mod tests {
     fn rejects_bad_arguments() {
         assert!(parse(&["--launch"]).is_err());
         assert!(parse(&["--bogus"]).is_err());
+    }
+
+    #[test]
+    fn attract_selection_filters_launchable_games_and_avoids_repeats() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/fake/games");
+        let mut games = game::discover(&fixtures).games;
+        for game in &mut games {
+            if game.id == "exit-status-1" {
+                game.platform = "other".into();
+            }
+        }
+        let mut config = AttractModeConfig::default();
+        let select = |config: &AttractModeConfig, previous: Option<&str>| {
+            select_attract_game(config, &games, previous).map(|v| v.0)
+        };
+        assert_eq!(select(&config, Some("sleep-5s")).unwrap(), "exit-status-1");
+        assert_eq!(select(&config, Some("exit-status-1")).unwrap(), "sleep-5s");
+        config.selection = AttractSelection::RandomPlatform;
+        config.platform = "other".into();
+        assert_eq!(
+            select(&config, Some("exit-status-1")).unwrap(),
+            "exit-status-1"
+        );
+        config.platform = "missing".into();
+        assert!(select(&config, None).unwrap_err().contains("platform"));
+        config.selection = AttractSelection::Fixed;
+        config.game_id = "sleep-5s".into();
+        assert_eq!(select(&config, Some("sleep-5s")).unwrap(), "sleep-5s");
+        config.game_id = "missing-emulator".into();
+        assert!(select(&config, None).is_err());
+        config.game_id = "unknown".into();
+        assert!(
+            select(&config, None)
+                .unwrap_err()
+                .contains("unknown game ID")
+        );
     }
 }

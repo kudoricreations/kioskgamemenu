@@ -8,6 +8,7 @@ license = "GPL-3.0-only"
 readme = "README.md"
 
 [dependencies]
+libc = "0.2"
 # No "bundled" or "static-link": SDL2 is linked dynamically against the
 # distribution's libraries (sdl2-compat on Arch Linux).
 sdl2 = { version = "0.38", default-features = false, features = ["image", "mixer", "ttf"] }

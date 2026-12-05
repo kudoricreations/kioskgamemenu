@@ -131,7 +131,7 @@ fn key_nav(key: Keycode) -> Option<Nav> {
 
 struct Pad {
     /// Keeps the controller open; closing it stops its events.
-    _controller: GameController,
+    controller: GameController,
     x: i16,
     y: i16,
     direction: Option<Nav>,
@@ -174,7 +174,7 @@ impl Input {
                 if let Entry::Vacant(entry) = self.pads.entry(controller.instance_id()) {
                     log_info!("controller connected: {}", controller.name());
                     entry.insert(Pad {
-                        _controller: controller,
+                        controller,
                         x: 0,
                         y: 0,
                         direction: None,
@@ -194,8 +194,49 @@ impl Input {
         self.repeater.active.is_some()
     }
 
+    pub fn controller_held(&self) -> bool {
+        self.is_repeating()
+            || self.pads.values().any(|pad| {
+                [
+                    Axis::LeftX,
+                    Axis::LeftY,
+                    Axis::RightX,
+                    Axis::RightY,
+                    Axis::TriggerLeft,
+                    Axis::TriggerRight,
+                ]
+                .into_iter()
+                .any(|axis| meaningful_axis(pad.controller.axis(axis)))
+                    || [
+                        Button::A,
+                        Button::B,
+                        Button::X,
+                        Button::Y,
+                        Button::Back,
+                        Button::Guide,
+                        Button::Start,
+                        Button::LeftStick,
+                        Button::RightStick,
+                        Button::LeftShoulder,
+                        Button::RightShoulder,
+                        Button::DPadUp,
+                        Button::DPadDown,
+                        Button::DPadLeft,
+                        Button::DPadRight,
+                        Button::Misc1,
+                        Button::Paddle1,
+                        Button::Paddle2,
+                        Button::Paddle3,
+                        Button::Paddle4,
+                        Button::Touchpad,
+                    ]
+                    .into_iter()
+                    .any(|button| pad.controller.button(button))
+            })
+    }
+
     /// Handles one SDL event, appending any resulting actions.
-    pub fn handle_event(&mut self, event: &Event, now: u64, actions: &mut Vec<Action>) {
+    pub fn handle_event(&mut self, event: &Event, now: u64, actions: &mut Vec<Action>) -> bool {
         let fired =
             match *event {
                 Event::ControllerDeviceAdded { which, .. } => {
@@ -253,6 +294,14 @@ impl Input {
                 _ => None,
             };
         actions.extend(fired.map(Action::Navigate));
+        match *event {
+            Event::KeyDown { .. }
+            | Event::KeyUp { .. }
+            | Event::ControllerButtonDown { .. }
+            | Event::ControllerButtonUp { .. } => true,
+            Event::ControllerAxisMotion { value, .. } => meaningful_axis(value),
+            _ => false,
+        }
     }
 
     fn handle_axis(&mut self, which: u32, axis: Axis, value: i16, now: u64) -> Option<Nav> {
@@ -275,6 +324,10 @@ impl Input {
     pub fn tick(&mut self, now: u64, actions: &mut Vec<Action>) {
         actions.extend(self.repeater.poll(now).map(Action::Navigate));
     }
+}
+
+fn meaningful_axis(value: i16) -> bool {
+    i32::from(value).abs() >= STICK_ENGAGE
 }
 
 #[cfg(test)]

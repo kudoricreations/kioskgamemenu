@@ -11,6 +11,7 @@
 //! renderer before the video subsystem.
 
 use std::collections::HashMap;
+use std::fs::File;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -27,7 +28,7 @@ use sdl2::{Sdl, VideoSubsystem};
 
 use crate::audio::Audio;
 use crate::config::{AppearanceConfig, Config, LayoutConfig};
-use crate::fbdev::Framebuffer;
+use crate::fbdev::{Framebuffer, console_active};
 use crate::gamepad::{Action, Input};
 use crate::launcher::LaunchPlan;
 use crate::menu::{Area, Layout, MenuState, cover_crop, fit_inside};
@@ -77,7 +78,7 @@ const PLACEHOLDERS: [Color; 6] = [
 pub enum SessionEnd {
     Quit,
     Escape,
-    Launch(LaunchPlan),
+    Launch { plan: LaunchPlan, automatic: bool },
 }
 
 /// Runs the menu until the player launches a game or the process is asked to
@@ -90,7 +91,7 @@ pub enum SessionEnd {
 pub fn run_session(
     config: &Config,
     menu: &mut MenuState,
-    on_select: &mut dyn FnMut(&mut MenuState) -> Option<LaunchPlan>,
+    on_select: &mut dyn FnMut(&mut MenuState, bool) -> Option<LaunchPlan>,
 ) -> Result<SessionEnd, String> {
     // Hints do not survive SDL_Quit, so these are set for every session. Going
     // through the hint rather than the environment keeps the setting out of
@@ -117,10 +118,26 @@ pub fn run_session(
         .inspect_err(|e| log_warn!("font support unavailable, text disabled: {e}"))
         .ok();
 
+    let kms_vt = video.current_video_driver().eq_ignore_ascii_case("kmsdrm");
+    let mut attract = config.attract_mode.enabled;
+    let console = if attract && kms_vt {
+        match File::open("/dev/tty") {
+            Ok(tty) => Some(tty),
+            Err(e) => {
+                log_warn!("attract mode cannot check the active VT: {e}");
+                attract = false;
+                None
+            }
+        }
+    } else {
+        None
+    };
     let resources = SessionResources {
         sdl: &sdl,
         config,
         ttf: ttf.as_ref(),
+        attract,
+        console,
     };
     if framebuffer {
         let (fb, surface) = Framebuffer::open()?;
@@ -157,13 +174,15 @@ struct SessionResources<'a> {
     sdl: &'a Sdl,
     config: &'a Config,
     ttf: Option<&'a Sdl2TtfContext>,
+    attract: bool,
+    console: Option<File>,
 }
 
 fn run_menu<T: RenderTarget>(
     resources: SessionResources<'_>,
     mut renderer: Renderer<'_, '_, T>,
     menu: &mut MenuState,
-    on_select: &mut dyn FnMut(&mut MenuState) -> Option<LaunchPlan>,
+    on_select: &mut dyn FnMut(&mut MenuState, bool) -> Option<LaunchPlan>,
     mut framebuffer: Option<Framebuffer>,
     present: impl Fn(&Framebuffer, &Canvas<T>),
 ) -> Result<SessionEnd, String> {
@@ -181,6 +200,8 @@ fn run_menu<T: RenderTarget>(
     }
 
     let started = Instant::now();
+    let mut last_input = started;
+    let idle = Duration::from_secs(resources.config.attract_mode.menu_idle_seconds);
     let mut first_frame = true;
     let mut notice_deadline = None;
     let mut dirty = true;
@@ -226,7 +247,11 @@ fn run_menu<T: RenderTarget>(
                     renderer.forget_textures();
                     dirty = true;
                 }
-                other => input.handle_event(&other, now, &mut actions),
+                other => {
+                    if input.handle_event(&other, now, &mut actions) {
+                        last_input = Instant::now();
+                    }
+                }
             }
         }
         input.tick(now, &mut actions);
@@ -244,11 +269,14 @@ fn run_menu<T: RenderTarget>(
                 Action::Launch if started.elapsed() >= LAUNCH_GUARD => {
                     menu.clear_notice();
                     notice_deadline = None;
-                    if let Some(plan) = on_select(menu) {
+                    if let Some(plan) = on_select(menu, false) {
                         if let Some(audio) = &audio {
                             audio.finish_for_launch();
                         }
-                        break 'session SessionEnd::Launch(plan);
+                        break 'session SessionEnd::Launch {
+                            plan,
+                            automatic: false,
+                        };
                     }
                 }
                 Action::Launch => {}
@@ -258,6 +286,37 @@ fn run_menu<T: RenderTarget>(
         if selection_moved {
             if let Some(audio) = &audio {
                 audio.play_select();
+            }
+        }
+
+        if resources.attract {
+            let active_vt = || {
+                framebuffer.as_ref().is_none_or(Framebuffer::active)
+                    && resources.console.as_ref().is_none_or(console_active)
+            };
+            let keyboard_held = framebuffer.as_ref().map_or_else(
+                || {
+                    event_pump
+                        .keyboard_state()
+                        .pressed_scancodes()
+                        .next()
+                        .is_some()
+                },
+                Framebuffer::keyboard_held,
+            );
+            if !active || !active_vt() || keyboard_held || input.controller_held() {
+                last_input = Instant::now();
+            } else if last_input.elapsed() >= idle {
+                if let Some(plan) = on_select(menu, true).filter(|_| active_vt()) {
+                    if let Some(audio) = &audio {
+                        audio.finish_for_launch();
+                    }
+                    break 'session SessionEnd::Launch {
+                        plan,
+                        automatic: true,
+                    };
+                }
+                last_input = Instant::now();
             }
         }
 

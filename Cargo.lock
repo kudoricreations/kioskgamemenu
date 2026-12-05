@@ -145,6 +145,7 @@ name = "kioskgamemenu"
 version = "0.1.0"
 dependencies = [
  "cc",
+ "libc",
  "rusqlite",
  "sdl2",
  "serde",
