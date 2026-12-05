@@ -6,6 +6,7 @@ use std::ops::Range;
 
 use serde::Deserialize;
 
+use crate::config::LayoutConfig;
 use crate::game::Game;
 use crate::statistics::GameStats;
 
@@ -301,21 +302,43 @@ pub struct Layout {
 
 impl Layout {
     /// A banner needs a taller header, which the cover grid gives up.
-    pub fn compute(width: u32, height: u32, has_banner: bool) -> Self {
+    pub fn compute(width: u32, height: u32, has_banner: bool, mode: LayoutConfig) -> Self {
         let (width, height) = (width.max(160), height.max(120));
         let margin = (width / 40).max(8);
-        let gap = (height / 40).max(6);
-        let header_height = height / if has_banner { 6 } else { 10 };
+        let explicit_grid = matches!(mode, LayoutConfig::Grid { .. });
+        let gap = (height / 40).max(if explicit_grid { 10 } else { 6 });
+        let header_height = height
+            / match (has_banner, explicit_grid) {
+                (true, true) => 8,
+                (true, false) => 6,
+                (false, _) => 10,
+            };
         let footer_height = height / 12;
         let title_height = height / 18;
 
         let grid_width = width - 2 * margin;
         let grid_height = height - header_height - footer_height;
-        let rows = (height / 300).clamp(1, 3);
+        let (columns, rows, cover_width) = match mode {
+            LayoutConfig::Auto => {
+                let rows = (height / 300).clamp(1, 3);
+                let cell_height = (grid_height - (rows - 1) * gap) / rows;
+                let cover_height = cell_height.saturating_sub(title_height).max(1);
+                let cover_width = (cover_height * 3 / 4).clamp(1, grid_width);
+                let columns = ((grid_width + gap) / (cover_width + gap)).max(1);
+                (columns, rows, cover_width)
+            }
+            LayoutConfig::Grid { columns, rows } => {
+                // Keep room for the preview and title even on a small output.
+                let min_width = (width / 12).max(58);
+                let min_height = title_height + (height / 12).max(30);
+                let columns = columns.clamp(1, ((grid_width + gap) / (min_width + gap)).max(1));
+                let rows = rows.clamp(1, ((grid_height + gap) / (min_height + gap)).max(1));
+                let cover_width = (grid_width - (columns - 1) * gap) / columns;
+                (columns, rows, cover_width)
+            }
+        };
         let cell_height = (grid_height - (rows - 1) * gap) / rows;
         let cover_height = cell_height.saturating_sub(title_height).max(1);
-        let cover_width = (cover_height * 3 / 4).clamp(1, grid_width);
-        let columns = ((grid_width + gap) / (cover_width + gap)).max(1);
         let used_width = columns * cover_width + (columns - 1) * gap;
 
         Self {
@@ -623,7 +646,7 @@ mod tests {
             (1080, 1920),
         ] {
             for has_banner in [false, true] {
-                let layout = Layout::compute(width, height, has_banner);
+                let layout = Layout::compute(width, height, has_banner, LayoutConfig::Auto);
                 let last = layout.cover_area(layout.columns * layout.rows - 1);
                 let right = last.x + last.width as i32;
                 let bottom = last.y + (last.height + layout.title_height) as i32;
@@ -638,15 +661,51 @@ mod tests {
     }
 
     #[test]
+    fn configured_grids_fit_and_drive_navigation() {
+        for (columns, rows) in [(2, 2), (3, 3), (5, 2)] {
+            let mode = LayoutConfig::Grid { columns, rows };
+            let layout = Layout::compute(564, 424, true, mode);
+            let (columns, rows) = (columns as usize, rows as usize);
+            assert_eq!((layout.columns, layout.rows), (columns, rows));
+            let page = columns * rows;
+            let last = layout.cover_area(page - 1);
+            assert!(last.x + last.width as i32 <= layout.width as i32 - layout.margin);
+            assert!(
+                last.y + (last.height + layout.title_height) as i32
+                    <= (layout.height - layout.footer_height) as i32
+            );
+            let mut menu = numbered_menu(2 * page, columns, rows);
+            assert_eq!(menu.visible_positions().len(), page);
+            assert!(menu.navigate(Nav::Down));
+            assert_eq!(menu.selected_position(), columns);
+            assert!(menu.navigate(Nav::Right));
+            assert!(menu.navigate(Nav::PageDown));
+            assert_eq!(menu.selected_position(), page + columns + 1);
+            assert!(menu.visible_positions().contains(&menu.selected_position()));
+            assert!(menu.navigate(Nav::PageUp));
+            assert!(menu.navigate(Nav::Left));
+            assert!(menu.navigate(Nav::Up));
+            assert_eq!(menu.selected_position(), 0);
+        }
+
+        let oversized = LayoutConfig::Grid {
+            columns: u32::MAX,
+            rows: u32::MAX,
+        };
+        let compact = Layout::compute(320, 240, true, oversized);
+        assert!(compact.cover_width >= 58 && compact.cover_height >= 30);
+    }
+
+    #[test]
     fn degenerate_output_size_does_not_panic() {
-        let layout = Layout::compute(0, 0, true);
+        let layout = Layout::compute(0, 0, true, LayoutConfig::Auto);
         assert!(layout.columns >= 1 && layout.cover_width >= 1);
     }
 
     #[test]
     fn banner_stays_inside_the_header_and_clear_of_the_covers() {
         for (width, height) in [(320, 240), (1280, 800), (3840, 2160)] {
-            let layout = Layout::compute(width, height, true);
+            let layout = Layout::compute(width, height, true, LayoutConfig::Auto);
             let banner = layout.banner_area();
             assert!(banner.y + banner.height as i32 <= layout.grid_y);
             assert!(banner.x + (banner.width as i32) < width as i32);

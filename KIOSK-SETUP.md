@@ -23,15 +23,32 @@ Verified on December 5, 2026. The HP laptop (`oldhplaptop`) runs the game menu a
 
 ## How the menu displays and launches games
 
-The deployed config uses `display.backend = "fbdev"`, `display.overscan_percent = 6`, and `launcher.keepLauncherRunning = true`. The menu reads the framebuffer geometry and pixel format from the kernel, draws to an SDL software surface, and copies each updated frame into the mapped framebuffer. The 6% inset on each edge keeps the menu title, footer and scrollbar within the visible CRT area. The menu uses the Linux console for keyboard input and SDL for controllers, artwork, fonts and audio. The menu runs without X11 or Wayland.
+The deployed config uses `display.backend = "fbdev"`, `display.overscan_percent = 6`, and `launcher.keepLauncherRunning = true`. The active layout is `mode = "grid"` with two columns and two rows in a 564×424 safe area. The menu reads the framebuffer geometry and pixel format from the kernel, draws to an SDL software surface, and copies each updated frame into the mapped framebuffer. The 6% inset on each edge keeps the menu title, footer and scrollbar within the visible CRT area. The menu uses the Linux console for keyboard input and SDL for controllers, artwork, fonts and audio. The menu runs without X11 or Wayland.
 
-When a game starts, the menu restores the VT and releases its framebuffer mapping. The emulator runs as a child process under `arcade` and chooses its own display backend and geometry. When the emulator exits, the menu reopens the framebuffer. The menu inset applies only to the menu.
+When a game starts, the menu restores the VT and releases its framebuffer mapping. The emulator runs as a child process under `arcade` and chooses its own display backend and geometry. When the emulator exits, the menu reopens the framebuffer. The emulator retains its own display geometry.
 
 ## Verification and maintenance
 
 - After a reboot, SSH returned and the supervisor and menu were running as `arcade` on active tty1. The log reported `display ready: fbdev, output (640, 480)`.
 - A direct capture from the laptop's framebuffer and a photo from the desktop webcam confirmed the full menu was visible on the CRT after applying the inset.
-- A virtual keyboard moved the selection. A virtual Xbox 360 controller launched Top Gear, which appeared on the CRT. The framebuffer menu returned when RetroArch exited. Physical controller hardware and audio output remain unverified.
-- The deployed configuration check found 14 games with zero problems. All 107 repository tests passed in a serial run.
+- A virtual keyboard moved the selection. A virtual Xbox 360 controller launched Top Gear, which appeared on the CRT. The framebuffer menu returned when RetroArch exited. A Logitech Gamepad F310 is also detected by SDL. During the grid update, a virtual keyboard verified all four directions and page scrolling, and a virtual Xbox 360 controller verified bumper paging and game launch. Mixer tracing confirmed successful music looping and playback calls for both effects. Nonzero PCM reached the mixer output and the menu held the HDMI ALSA device. Speaker output was not checked acoustically.
+- The deployed configuration check found 14 games with zero problems. All 109 repository tests passed in a serial run after the grid update.
 
 Keep source changes on the development desktop. See the [README deployment instructions](README.md#updating-the-hp-kiosk-deployment) for building, updating, capturing the display and rolling back. The laptop's previous binary and config are backed up at `/root/kioskgamemenu-before-fbdev.VzQajn`.
+
+## Grid and asset deployment
+
+From the development desktop, run `./scripts/deploy-hp-kiosk.sh`. It builds
+the locked release, stages the binary and assets over SSH, backs up replaced
+files, validates the laptop's existing game definitions, stops the running
+menu as `arcade`, installs the update and restarts `getty@tty1.service`.
+The script keeps the game definitions, emulator settings, display backend,
+sound routing, and boot configuration in place. The deployed background dim
+level is 15% for the dark wallpaper.
+
+The pre-grid backup lives at
+`/root/kioskgamemenu-before-grid.plv9Hl` on the laptop. It contains the original
+binary, config and any overwritten artwork, with `new-files` listing paths
+added by the update. To roll back, stop the loop, restore the saved files,
+remove the paths listed in `new-files` and restart `getty@tty1.service`.
+See the [asset sources](assets/SOURCES.md) for the artwork and directory mapping.

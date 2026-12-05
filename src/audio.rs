@@ -114,7 +114,13 @@ impl Audio {
         let decoders: Vec<_> = (0..mixer::get_music_decoders_number())
             .map(mixer::get_music_decoder)
             .collect();
-        log_info!("audio ready, decoders loaded: {}", decoders.join(" "));
+        log_info!(
+            "audio ready: music {}, selection {}, launch {} (decoders: {})",
+            audio.music.is_some(),
+            audio.select.is_some(),
+            audio.launch.is_some(),
+            decoders.join(" "),
+        );
         Some(audio)
     }
 

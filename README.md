@@ -248,6 +248,25 @@ ssh root@192.168.1.7 'ffmpeg -v error -f fbdev -i /dev/fb0 -frames:v 1 -f image2
 fswebcam -d /dev/video0 -r 1280x720 --no-banner /tmp/kiosk-crt.jpg
 ```
 
+### Grid layout
+
+Omit `[layout]` or set `mode = "auto"` to use the original adaptive layout.
+For a fixed grid, set the desired positive column and row counts. The renderer
+reduces dimensions when necessary to keep room for previews and titles in the
+available safe area. Page Up and Page Down move by the number of visible slots.
+
+```toml
+[layout]
+mode = "grid"
+columns = 2
+rows = 2
+```
+
+The HP kiosk uses 2×2 with a 6% inset at 640×480. Run
+`./scripts/deploy-hp-kiosk.sh` from the development checkout to update its
+binary, grid configuration and assets. See the [kiosk setup](KIOSK-SETUP.md)
+and [asset sources](assets/SOURCES.md) for the deployment and file mapping.
+
 ### Access requirements
 
 **Foreground TTY.** KMSDRM needs DRM master, so the launcher must run on the

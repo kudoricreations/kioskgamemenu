@@ -16,6 +16,7 @@ use crate::menu::SortMode;
 pub struct Config {
     pub launcher: LauncherConfig,
     pub display: DisplayConfig,
+    pub layout: LayoutConfig,
     pub storage: StorageConfig,
     pub games: GamesConfig,
     pub menu: MenuConfig,
@@ -68,6 +69,17 @@ impl Default for DisplayConfig {
             font: "assets/fonts/Lato-Regular.ttf".into(),
         }
     }
+}
+
+#[derive(Debug, Default, Clone, Copy, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum LayoutConfig {
+    #[default]
+    Auto,
+    Grid {
+        columns: u32,
+        rows: u32,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -188,6 +200,11 @@ impl Config {
         if self.display.overscan_percent > 15 {
             return Err("display.overscan_percent must be between 0 and 15".into());
         }
+        if let LayoutConfig::Grid { columns, rows } = self.layout {
+            if columns == 0 || rows == 0 {
+                return Err("layout.columns and layout.rows must be positive".into());
+            }
+        }
         let paths = [
             ("display.font", &self.display.font),
             ("storage.database", &self.storage.database),
@@ -256,6 +273,22 @@ mod tests {
 
     fn parse(text: &str) -> Result<Config, String> {
         Config::parse(text, Path::new(BASE))
+    }
+
+    #[test]
+    fn layout_defaults_to_auto_and_validates_explicit_grids() {
+        assert!(matches!(parse("").unwrap().layout, LayoutConfig::Auto));
+        assert!(matches!(
+            parse("[layout]\nmode = 'grid'\ncolumns = 2\nrows = 3")
+                .unwrap()
+                .layout,
+            LayoutConfig::Grid {
+                columns: 2,
+                rows: 3
+            }
+        ));
+        assert!(parse("[layout]\nmode = 'grid'\ncolumns = 0\nrows = 2").is_err());
+        assert!(parse("[layout]\nmode = 'grid'\ncolumns = 2").is_err());
     }
 
     #[test]

@@ -26,7 +26,7 @@ use sdl2::ttf::{Font, Sdl2TtfContext};
 use sdl2::{Sdl, VideoSubsystem};
 
 use crate::audio::Audio;
-use crate::config::{AppearanceConfig, Config};
+use crate::config::{AppearanceConfig, Config, LayoutConfig};
 use crate::fbdev::Framebuffer;
 use crate::gamepad::{Action, Input};
 use crate::launcher::LaunchPlan;
@@ -360,7 +360,12 @@ impl Fonts<'_> {
     }
 }
 
-fn load_fonts<'t>(ttf: &'t Sdl2TtfContext, configured: &Path, height: u32) -> Option<Fonts<'t>> {
+fn load_fonts<'t>(
+    ttf: &'t Sdl2TtfContext,
+    configured: &Path,
+    height: u32,
+    grid: bool,
+) -> Option<Fonts<'t>> {
     let fallbacks = FALLBACK_FONTS.iter().map(Path::new);
     let point = |divisor: u32| (height / divisor).max(9) as u16;
     for path in std::iter::once(configured).chain(fallbacks) {
@@ -371,8 +376,8 @@ fn load_fonts<'t>(ttf: &'t Sdl2TtfContext, configured: &Path, height: u32) -> Op
         match (
             load(point(10)),
             load(point(24)),
-            load(point(36)),
-            load(point(46)),
+            load(point(if grid { 28 } else { 36 })),
+            load(point(if grid { 36 } else { 46 })),
         ) {
             (Ok(display), Ok(heading), Ok(body), Ok(small)) => {
                 return Some(Fonts {
@@ -413,6 +418,7 @@ struct Renderer<'c, 't, T: RenderTarget> {
     platforms_directory: PathBuf,
     appearance: &'t AppearanceConfig,
     overscan_percent: u32,
+    layout_mode: LayoutConfig,
     layout: Option<Layout>,
     /// The outer `Option` means "not loaded yet", the inner one "no image".
     background: Option<Option<Texture<'c>>>,
@@ -440,6 +446,7 @@ impl<'c, 't, T: RenderTarget> Renderer<'c, 't, T> {
             platforms_directory: config.games.platforms_directory.clone(),
             appearance: &config.appearance,
             overscan_percent: config.display.overscan_percent,
+            layout_mode: config.layout,
             layout: None,
             background: None,
             banner: None,
@@ -465,14 +472,26 @@ impl<'c, 't, T: RenderTarget> Renderer<'c, 't, T> {
             self.banner = Some(self.load_image(path, MAX_BANNER_SIDE));
         }
         let has_banner = matches!(self.banner, Some(Some(_)));
-        let current = Layout::compute(width, height, has_banner);
+        let current = Layout::compute(width, height, has_banner, self.layout_mode);
         if self.layout != Some(current) {
             self.layout = Some(current);
+            log_info!(
+                "menu layout: {}x{} grid in {}x{} safe area",
+                current.columns,
+                current.rows,
+                current.width,
+                current.height
+            );
             menu.set_viewport(current.columns, current.rows);
             self.text.clear();
-            self.fonts = self
-                .ttf
-                .and_then(|ttf| load_fonts(ttf, &self.font_path, current.height));
+            self.fonts = self.ttf.and_then(|ttf| {
+                load_fonts(
+                    ttf,
+                    &self.font_path,
+                    current.height,
+                    matches!(self.layout_mode, LayoutConfig::Grid { .. }),
+                )
+            });
         }
         current
     }
@@ -580,7 +599,7 @@ impl<'c, 't, T: RenderTarget> Renderer<'c, 't, T> {
             }
             let area = layout.cover_area(slot);
             self.draw_cover(&game.id, &game.title, area);
-            self.draw_platform_icon(&game.platform, area, layout);
+            self.draw_platform_icon(&game.platform, area);
 
             if self.has_wallpaper() {
                 self.draw_text_backdrop(Area {
@@ -598,7 +617,7 @@ impl<'c, 't, T: RenderTarget> Renderer<'c, 't, T> {
                 FontSize::Body,
                 color,
                 area.x + 2,
-                area.y + area.height as i32 + 6,
+                area.y + area.height as i32 + (layout.title_height / 5).clamp(2, 6) as i32,
                 width,
             );
             if selected {
@@ -645,14 +664,15 @@ impl<'c, 't, T: RenderTarget> Renderer<'c, 't, T> {
         self.draw_text_centered(&initials, FontSize::Display, TEXT, area);
     }
 
-    fn draw_platform_icon(&mut self, platform: &str, cover: Area, layout: Layout) {
-        let side = (layout.cover_height / 7).max(16);
+    fn draw_platform_icon(&mut self, platform: &str, cover: Area) {
         let inset = 6;
+        let height = (cover.height / 5).clamp(18, 44).min(cover.height);
+        let width = (height * 2).min(cover.width.saturating_sub(inset).max(1));
         let badge = Area {
-            x: cover.x + cover.width as i32 - side as i32 - inset,
-            y: cover.y + cover.height as i32 - side as i32 - inset,
-            width: side,
-            height: side,
+            x: cover.x + (cover.width - width).saturating_sub(inset) as i32,
+            y: cover.y + (cover.height - height).saturating_sub(inset) as i32,
+            width,
+            height,
         };
         if !self.icons.contains_key(platform) {
             let path = self.platforms_directory.join(format!("{platform}.png"));
@@ -726,11 +746,12 @@ impl<'c, 't, T: RenderTarget> Renderer<'c, 't, T> {
 
         if let Some(banner_width) = self.draw_banner(layout) {
             let right = layout.width - banner_width - 3 * layout.margin as u32;
+            let y = (layout.header_height / 12) as i32;
             if let Some(title) = selected {
                 self.draw_text_right(title, FontSize::Heading, TEXT, layout, y, right);
             }
             if let Some(summary) = summary {
-                let below = y + (layout.height / 14) as i32;
+                let below = (layout.header_height * 5 / 9) as i32;
                 self.draw_text_right(&summary, FontSize::Small, MUTED, layout, below, right);
             }
         } else {
